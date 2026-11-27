@@ -1,25 +1,28 @@
 """
-crypto_utils.py — RSA-2048 key generation and loading utilities.
+crypto_utils.py — RSA-2048 key-pair management, encryption, and decryption.
 
-Sub-Step 2.2: Key-pair management only.
-Decryption and payload validation will be added in a later sub-step.
+Sub-Step 2.3: Adds RSA-OAEP (SHA-256) encrypt / decrypt on top of the
+key-generation utilities written in Sub-Step 2.2.
 """
 
+import base64
+import json
 from pathlib import Path
 
-from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa, padding
+from cryptography.hazmat.primitives import serialization, hashes
 
 
 # ── Default key paths (relative to this file's directory) ───────────────────
 _BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_PRIVATE_KEY_PATH = _BASE_DIR / "private_key.pem"
-DEFAULT_PUBLIC_KEY_PATH = _BASE_DIR / "public_key.pem"
+DEFAULT_PUBLIC_KEY_PATH  = _BASE_DIR / "public_key.pem"
 
 
+# ── Key generation ───────────────────────────────────────────────────────────
 def generate_key_pair(
     private_path: Path = DEFAULT_PRIVATE_KEY_PATH,
-    public_path: Path = DEFAULT_PUBLIC_KEY_PATH,
+    public_path: Path  = DEFAULT_PUBLIC_KEY_PATH,
 ) -> None:
     """
     Generate a 2048-bit RSA key pair and write both PEM files to disk.
@@ -50,7 +53,7 @@ def generate_key_pair(
 
 def ensure_keys_exist(
     private_path: Path = DEFAULT_PRIVATE_KEY_PATH,
-    public_path: Path = DEFAULT_PUBLIC_KEY_PATH,
+    public_path: Path  = DEFAULT_PUBLIC_KEY_PATH,
 ) -> None:
     """
     Check whether both key files exist. If either is missing, generate a
@@ -66,6 +69,7 @@ def ensure_keys_exist(
     print(f"[OK]   Public  key saved to: {public_path}")
 
 
+# ── Key loading ──────────────────────────────────────────────────────────────
 def load_private_key(path: Path = DEFAULT_PRIVATE_KEY_PATH):
     """Load and return an RSA private key object from a PEM file."""
     pem_data = path.read_bytes()
@@ -78,13 +82,93 @@ def load_public_key(path: Path = DEFAULT_PUBLIC_KEY_PATH):
     return serialization.load_pem_public_key(pem_data)
 
 
-# ── CLI entry point ─────────────────────────────────────────────────────────
+# ── OAEP padding helper ──────────────────────────────────────────────────────
+def _oaep() -> padding.OAEP:
+    """Return the OAEP padding instance used by both encrypt and decrypt."""
+    return padding.OAEP(
+        mgf=padding.MGF1(algorithm=hashes.SHA256()),
+        algorithm=hashes.SHA256(),
+        label=None,
+    )
+
+
+# ── Encryption (public key) ──────────────────────────────────────────────────
+def encrypt_payload(
+    data_dict: dict,
+    public_path: Path = DEFAULT_PUBLIC_KEY_PATH,
+) -> str:
+    """
+    Encrypt a Python dictionary with the RSA public key (OAEP / SHA-256).
+
+    Returns a Base64-encoded ciphertext string suitable for storing in
+    Firebase or sending over the wire.
+
+    Args:
+        data_dict:   The plain-text data to encrypt (must be JSON-serialisable).
+        public_path: Path to the PEM file containing the RSA public key.
+
+    Returns:
+        Base64-encoded ciphertext string.
+    """
+    plaintext = json.dumps(data_dict).encode("utf-8")
+    pub = load_public_key(public_path)
+    ciphertext = pub.encrypt(plaintext, _oaep())
+    return base64.b64encode(ciphertext).decode("ascii")
+
+
+# ── Decryption (private key) ─────────────────────────────────────────────────
+def decrypt_payload(
+    base64_encrypted_str: str,
+    private_path: Path = DEFAULT_PRIVATE_KEY_PATH,
+) -> dict:
+    """
+    Decrypt a Base64-encoded RSA-OAEP ciphertext and return a parsed dict.
+
+    Args:
+        base64_encrypted_str: Base64 string produced by ``encrypt_payload``
+                              (or by the mobile client).
+        private_path:         Path to the PEM file containing the RSA private key.
+
+    Returns:
+        Parsed Python dictionary decoded from the decrypted JSON bytes.
+
+    Raises:
+        ValueError: If the decrypted bytes are not valid JSON.
+        cryptography.exceptions.InvalidKey / ValueError: On bad ciphertext.
+    """
+    ciphertext = base64.b64decode(base64_encrypted_str)
+    priv = load_private_key(private_path)
+    plaintext = priv.decrypt(ciphertext, _oaep())
+    try:
+        return json.loads(plaintext.decode("utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Decrypted bytes are not valid JSON: {exc}") from exc
+
+
+# ── CLI entry point (round-trip smoke test) ──────────────────────────────────
 if __name__ == "__main__":
     ensure_keys_exist()
 
-    # Quick verification: load both keys and print their sizes
     priv = load_private_key()
-    pub = load_public_key()
+    pub  = load_public_key()
     print(f"\n   Private key size : {priv.key_size} bits")
     print(f"   Public  key size : {pub.key_size} bits")
     print("\n   Keys are ready. Copy public_key.pem to your mobile client.")
+
+    # ── RSA-OAEP round-trip smoke test ──────────────────────────────────────
+    print("\n── RSA-OAEP round-trip test ─────────────────────────────────────")
+    sample = {
+        "action": "unlock",
+        "user": "demo",
+        "timestamp": 1700000000,
+    }
+    print(f"   Original  : {sample}")
+
+    token = encrypt_payload(sample)
+    print(f"   Encrypted : {token[:60]}...")   # show first 60 chars
+
+    recovered = decrypt_payload(token)
+    print(f"   Decrypted : {recovered}")
+
+    assert recovered == sample, "Round-trip FAILED — data mismatch!"
+    print("\n   [PASS] Encrypt → Decrypt round-trip verified successfully.")
