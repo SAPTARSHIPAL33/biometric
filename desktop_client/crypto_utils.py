@@ -7,6 +7,7 @@ key-generation utilities written in Sub-Step 2.2.
 
 import base64
 import json
+import time
 from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric import rsa, padding
@@ -143,6 +144,71 @@ def decrypt_payload(
         return json.loads(plaintext.decode("utf-8"))
     except json.JSONDecodeError as exc:
         raise ValueError(f"Decrypted bytes are not valid JSON: {exc}") from exc
+
+
+# ── Replay-attack & payload validation ───────────────────────────────────────
+class PayloadValidator:
+    """
+    Validates decrypted unlock payloads against command, freshness, and nonce replay.
+    """
+
+    def __init__(
+        self,
+        max_age_seconds: int = 5,
+        expected_command: str = "unlock_pc",
+    ) -> None:
+        self.max_age_seconds = max_age_seconds
+        self.expected_command = expected_command
+        # Maps nonce -> unix timestamp when it was first accepted
+        self._seen_nonces: dict[str, float] = {}
+
+    def _cleanup_expired_nonces(self, now: float) -> None:
+        """Remove nonces older than the expiration window."""
+        expired = [
+            nonce
+            for nonce, seen_at in self._seen_nonces.items()
+            if (now - seen_at) > self.max_age_seconds
+        ]
+        for nonce in expired:
+            del self._seen_nonces[nonce]
+
+    def validate(self, payload: dict, current_time: float | None = None) -> dict:
+        """
+        Validate a decrypted payload dictionary.
+
+        Raises:
+            ValueError: If command, timestamp, or nonce is invalid, expired, or replayed.
+        """
+        if not isinstance(payload, dict):
+            raise ValueError("Payload must be a JSON object.")
+
+        command = payload.get("command")
+        if command != self.expected_command:
+            raise ValueError(
+                f"Invalid command: expected {self.expected_command!r}, got {command!r}."
+            )
+
+        timestamp = payload.get("timestamp")
+        if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
+            raise ValueError("Missing or invalid 'timestamp' field.")
+
+        now = time.time() if current_time is None else current_time
+        if abs(now - timestamp) > self.max_age_seconds:
+            raise ValueError(
+                f"Payload expired: age {abs(now - timestamp):.2f}s exceeds {self.max_age_seconds}s window."
+            )
+
+        nonce = payload.get("nonce")
+        if not isinstance(nonce, str) or not nonce.strip():
+            raise ValueError("Missing or invalid 'nonce' field.")
+
+        self._cleanup_expired_nonces(now)
+
+        if nonce in self._seen_nonces:
+            raise ValueError(f"Replay detected: nonce {nonce!r} has already been used.")
+
+        self._seen_nonces[nonce] = now
+        return payload
 
 
 # ── CLI entry point (round-trip smoke test) ──────────────────────────────────
