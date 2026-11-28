@@ -1,110 +1,126 @@
 import { useState } from 'react';
 import { StatusBar } from 'expo-status-bar';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { authenticateUser } from './src/services/biometricService';
+import { createEncryptedUnlockPayload } from './src/services/cryptoService';
 
 export default function App() {
-  const [status, setStatus] = useState('Tap the button to test fingerprint auth');
-  const [isSuccess, setIsSuccess] = useState(null);
-  const [busy, setBusy] = useState(false);
+  const [bioStatus, setBioStatus] = useState(null);
+  const [bioSuccess, setBioSuccess] = useState(null);
+  const [encToken, setEncToken]   = useState(null);
+  const [busy, setBusy]           = useState(false);
 
   const handleTestFingerprint = async () => {
     if (busy) return;
     setBusy(true);
-    setStatus('Waiting for biometric scan...');
-    setIsSuccess(null);
+    setBioStatus('Waiting for biometric scan...');
+    setBioSuccess(null);
+    setEncToken(null);
 
     const result = await authenticateUser();
-    setIsSuccess(result.success);
-    setStatus(
+    setBioSuccess(result.success);
+    setBioStatus(
       result.success
-        ? 'Scan succeeded! Identity verified.'
-        : `Scan failed: ${result.error}`
+        ? 'Fingerprint verified! ✅'
+        : `Auth failed: ${result.error}`
     );
     setBusy(false);
   };
 
-  return (
-    <View style={styles.container}>
-      <Text style={styles.title}>Biometric Unlock</Text>
-      <Text style={styles.subtitle}>Sub-Step 3.2: Biometric Test</Text>
+  const handleTestEncrypt = async () => {
+    if (busy) return;
+    setBusy(true);
+    setEncToken('Encrypting...');
 
+    try {
+      const token = await createEncryptedUnlockPayload();
+      setEncToken(token);
+      console.log('[cryptoService] Token length:', token.length);
+      console.log('[cryptoService] Token:', token);
+    } catch (err) {
+      setEncToken(`Error: ${err.message}`);
+    }
+    setBusy(false);
+  };
+
+  return (
+    <ScrollView contentContainerStyle={styles.container}>
+      <Text style={styles.title}>Biometric Unlock</Text>
+      <Text style={styles.subtitle}>Dev Test Screen</Text>
+
+      {/* ── Biometric test ───────────────────────────────── */}
       <Pressable
-        style={({ pressed }) => [
-          styles.button,
-          pressed && styles.buttonPressed,
-          busy && styles.buttonDisabled,
-        ]}
+        style={({ pressed }) => [styles.button, pressed && styles.pressed, busy && styles.disabled]}
         onPress={handleTestFingerprint}
         disabled={busy}
       >
-        <Text style={styles.buttonText}>
-          {busy ? 'Scanning...' : 'Test Fingerprint'}
-        </Text>
+        <Text style={styles.btnText}>Test Fingerprint</Text>
       </Pressable>
 
-      <Text
-        style={[
-          styles.status,
-          isSuccess === true && styles.statusSuccess,
-          isSuccess === false && styles.statusError,
-        ]}
+      {bioStatus && (
+        <Text style={[styles.status, bioSuccess === true && styles.success, bioSuccess === false && styles.error]}>
+          {bioStatus}
+        </Text>
+      )}
+
+      {/* ── Crypto test ──────────────────────────────────── */}
+      <Pressable
+        style={({ pressed }) => [styles.button, styles.buttonSecondary, pressed && styles.pressed, busy && styles.disabled]}
+        onPress={handleTestEncrypt}
+        disabled={busy}
       >
-        {status}
-      </Text>
+        <Text style={styles.btnText}>Test Encrypt Payload</Text>
+      </Pressable>
+
+      {encToken && (
+        <View style={styles.tokenBox}>
+          <Text style={styles.tokenLabel}>
+            Base64 token ({encToken.length} chars):
+          </Text>
+          <Text style={styles.tokenText} numberOfLines={4}>
+            {encToken}
+          </Text>
+        </View>
+      )}
 
       <StatusBar style="auto" />
-    </View>
+    </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
   container: {
-    flex: 1,
+    flexGrow: 1,
     backgroundColor: '#0f172a',
     alignItems: 'center',
     justifyContent: 'center',
     padding: 24,
+    gap: 16,
   },
-  title: {
-    fontSize: 26,
-    fontWeight: '700',
-    color: '#f8fafc',
-    marginBottom: 6,
-  },
-  subtitle: {
-    fontSize: 14,
-    color: '#94a3b8',
-    marginBottom: 32,
-  },
+  title: { fontSize: 26, fontWeight: '700', color: '#f8fafc' },
+  subtitle: { fontSize: 14, color: '#94a3b8', marginBottom: 8 },
   button: {
     backgroundColor: '#2563eb',
     paddingVertical: 14,
     paddingHorizontal: 28,
     borderRadius: 12,
-    marginBottom: 20,
+    width: '100%',
+    alignItems: 'center',
   },
-  buttonPressed: {
-    opacity: 0.85,
+  buttonSecondary: { backgroundColor: '#7c3aed' },
+  pressed: { opacity: 0.8 },
+  disabled: { opacity: 0.5 },
+  btnText: { color: '#fff', fontSize: 16, fontWeight: '600' },
+  status: { fontSize: 14, color: '#cbd5e1', textAlign: 'center' },
+  success: { color: '#4ade80' },
+  error: { color: '#f87171' },
+  tokenBox: {
+    backgroundColor: '#1e293b',
+    borderRadius: 10,
+    padding: 12,
+    width: '100%',
   },
-  buttonDisabled: {
-    opacity: 0.6,
-  },
-  buttonText: {
-    color: '#ffffff',
-    fontSize: 16,
-    fontWeight: '600',
-  },
-  status: {
-    fontSize: 15,
-    color: '#cbd5e1',
-    textAlign: 'center',
-  },
-  statusSuccess: {
-    color: '#4ade80',
-  },
-  statusError: {
-    color: '#f87171',
-  },
+  tokenLabel: { color: '#94a3b8', fontSize: 12, marginBottom: 4 },
+  tokenText: { color: '#a5f3fc', fontSize: 11, fontFamily: 'monospace' },
 });
