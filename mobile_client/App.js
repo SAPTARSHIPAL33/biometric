@@ -2,20 +2,21 @@
  * App.js — Sub-Step 3.6: Auto-biometric unlock flow.
  *
  * On startup:
- *   1. Registers push token with Firebase.
+ *   1. Registers push token with Firebase (non-blocking for notification taps).
  *   2. Attaches notification listeners (foreground + tap + cold-start).
  *
  * On unlock notification received/tapped:
+ *   - Deduplicates by notification identifier.
  *   - Rejects stale notifications older than 30 seconds.
+ *   - Waits briefly if the Android Activity is still coming to foreground.
  *   - Runs: authenticateUser() → createEncryptedUnlockPayload() → pushUnlockRequest()
- *
- * Also exposes a manual "Unlock Laptop" fallback button.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { StatusBar } from 'expo-status-bar';
 import * as Notifications from 'expo-notifications';
 import {
+  AppState,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -49,143 +50,176 @@ const STATUS = {
   ENCRYPTING: { text: 'Encrypting payload...', color: '#facc15', emoji: '🔐' },
   SENDING: { text: 'Sending unlock request...', color: '#60a5fa', emoji: '📤' },
   SUCCESS: { text: 'Unlock Sent ✅', color: '#4ade80', emoji: '🔓' },
-  STALE: { text: 'Notification expired — please re-lock your PC', color: '#f97316', emoji: '⏱' },
+  STALE: { text: 'Notification expired — please try again', color: '#f97316', emoji: '⏱' },
   REJECTED: { text: 'Fingerprint not recognised', color: '#f87171', emoji: '❌' },
   ERROR: { text: 'Error', color: '#f87171', emoji: '⚠️' },
 };
+
+function getNotificationTimestamp(notification) {
+  const data =
+    notification?.request?.content?.data ||
+    notification?.request?.trigger?.remoteMessage?.data ||
+    {};
+  const raw = data?.timestamp;
+  if (!raw) return null;
+  const parsed = Number.parseInt(String(raw), 10);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+function waitForForeground(delayMs = 350) {
+  return new Promise((resolve) => {
+    if (AppState.currentState === 'active') {
+      setTimeout(resolve, delayMs);
+      return;
+    }
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        sub.remove();
+        setTimeout(resolve, delayMs);
+      }
+    });
+    // Safety fallback in case AppState is already transitioning
+    setTimeout(() => {
+      sub.remove();
+      resolve();
+    }, 1500);
+  });
+}
 
 export default function App() {
   const [status, setStatus] = useState(STATUS.IDLE);
   const [errorDetail, setErrorDetail] = useState(null);
   const [busy, setBusy] = useState(false);
-  const notificationSub = useRef(null);
-  const responseSub = useRef(null);
 
-  // ── Core unlock chain ─────────────────────────────────────────────────────
-  const runUnlockFlow = useCallback(async (notificationTimestamp = null) => {
-    if (busy) return;
+  const busyRef = useRef(false);
+  const handledIdsRef = useRef(new Set());
+  const lastResponse = Notifications.useLastNotificationResponse();
+
+  // ── Core unlock chain (stable reference) ──────────────────────────────────
+  const runUnlockFlow = useCallback(async (notificationTimestamp = null, fromNotification = false) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setErrorDetail(null);
 
-    // 1. Stale notification guard
-    if (notificationTimestamp !== null) {
-      const ageSeconds = Math.floor(Date.now() / 1000) - notificationTimestamp;
-      if (ageSeconds > MAX_NOTIFICATION_AGE_SECONDS) {
-        setStatus(STATUS.STALE);
-        setErrorDetail(`Notification was ${ageSeconds}s old (limit: ${MAX_NOTIFICATION_AGE_SECONDS}s).`);
-        setBusy(false);
+    try {
+      // 1. Stale notification guard
+      if (notificationTimestamp !== null) {
+        const ageSeconds = Math.floor(Date.now() / 1000) - notificationTimestamp;
+        if (ageSeconds > MAX_NOTIFICATION_AGE_SECONDS) {
+          setStatus(STATUS.STALE);
+          setErrorDetail(`Notification was ${ageSeconds}s old (limit: ${MAX_NOTIFICATION_AGE_SECONDS}s).`);
+          return;
+        }
+      }
+
+      // Give Android a moment to bring the Activity into focus after notification tap
+      if (fromNotification) {
+        await waitForForeground(350);
+      }
+
+      // 2. Fingerprint authentication
+      setStatus(STATUS.AUTHENTICATING);
+      const authResult = await authenticateUser();
+      if (!authResult.success) {
+        setStatus(STATUS.REJECTED);
+        setErrorDetail(authResult.error || 'Fingerprint authentication was cancelled or failed.');
         return;
       }
-    }
 
-    // 2. Fingerprint authentication
-    setStatus(STATUS.AUTHENTICATING);
-    const authResult = await authenticateUser();
-    if (!authResult.success) {
-      setStatus(STATUS.REJECTED);
-      setErrorDetail(authResult.error || 'Fingerprint authentication was cancelled or failed.');
-      setBusy(false);
-      return;
-    }
+      // 3. Encrypt payload
+      setStatus(STATUS.ENCRYPTING);
+      const encryptedToken = await createEncryptedUnlockPayload();
 
-    // 3. Encrypt payload
-    setStatus(STATUS.ENCRYPTING);
-    let encryptedToken;
-    try {
-      encryptedToken = await createEncryptedUnlockPayload();
-    } catch (err) {
-      setStatus(STATUS.ERROR);
-      setErrorDetail(`Encryption error: ${err?.message}`);
-      setBusy(false);
-      return;
-    }
-
-    // 4. Push to Firebase /unlock_requests
-    setStatus(STATUS.SENDING);
-    try {
+      // 4. Push to Firebase /unlock_requests
+      setStatus(STATUS.SENDING);
       await pushUnlockRequest(encryptedToken);
+
+      setStatus(STATUS.SUCCESS);
+      setTimeout(() => {
+        setStatus(STATUS.IDLE);
+      }, 4000);
     } catch (err) {
       setStatus(STATUS.ERROR);
-      setErrorDetail(`Firebase write error: ${err?.message}`);
+      setErrorDetail(err?.message || 'Unexpected unlock error.');
+    } finally {
+      busyRef.current = false;
       setBusy(false);
-      return;
     }
+  }, []);
 
-    setStatus(STATUS.SUCCESS);
-    // Auto-reset to idle after 4 seconds
-    setTimeout(() => {
-      setStatus(STATUS.IDLE);
-      setBusy(false);
-    }, 4000);
-  }, [busy]);
+  const handleNotificationResponse = useCallback(
+    (response) => {
+      const id = response?.notification?.request?.identifier;
+      if (id && handledIdsRef.current.has(id)) return;
+      if (id) handledIdsRef.current.add(id);
 
-  // ── Extract Unix timestamp from FCM notification data ────────────────────
-  function getNotificationTimestamp(notification) {
-    const data =
-      notification?.request?.content?.data ||
-      notification?.request?.trigger?.remoteMessage?.data ||
-      {};
-    const raw = data?.timestamp;
-    if (!raw) return null;
-    const parsed = parseInt(raw, 10);
-    return isNaN(parsed) ? null : parsed;
-  }
+      const ts = getNotificationTimestamp(response?.notification);
+      runUnlockFlow(ts, true);
+    },
+    [runUnlockFlow]
+  );
 
-  // ── Startup: register push token + cold-start tap check ──────────────────
+  // ── Startup: register push token (do not block notification handling) ─────
   useEffect(() => {
+    let mounted = true;
     (async () => {
       setStatus(STATUS.REGISTERING);
       const reg = await registerForPushNotificationsAsync();
+      if (!mounted) return;
       if (!reg.success) {
         setStatus(STATUS.ERROR);
         setErrorDetail(reg.error);
         return;
       }
-      setStatus(STATUS.IDLE);
-
-      // Handle cold-start: app was opened BY tapping the notification
-      const lastResponse = await Notifications.getLastNotificationResponseAsync();
-      if (lastResponse) {
-        const ts = getNotificationTimestamp(lastResponse.notification);
-        await runUnlockFlow(ts);
+      if (!busyRef.current) {
+        setStatus(STATUS.IDLE);
       }
     })();
-  }, []);  // eslint-disable-line react-hooks/exhaustive-deps
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
-  // ── Listeners: foreground notification + notification tap ─────────────────
+  // ── Handle cold-start / last notification tap ─────────────────────────────
   useEffect(() => {
-    // Fires when notification arrives while app is in foreground
-    notificationSub.current = Notifications.addNotificationReceivedListener(
+    if (lastResponse) {
+      handleNotificationResponse(lastResponse);
+    }
+  }, [lastResponse, handleNotificationResponse]);
+
+  // ── Listeners: foreground arrival + notification tap ──────────────────────
+  useEffect(() => {
+    const receivedSub = Notifications.addNotificationReceivedListener(
       (notification) => {
+        const id = notification?.request?.identifier;
+        if (id && handledIdsRef.current.has(id)) return;
+        if (id) handledIdsRef.current.add(id);
+
         const ts = getNotificationTimestamp(notification);
-        runUnlockFlow(ts);
+        runUnlockFlow(ts, false);
       }
     );
 
-    // Fires when user taps the notification from shade / lock screen
-    responseSub.current = Notifications.addNotificationResponseReceivedListener(
+    const responseSub = Notifications.addNotificationResponseReceivedListener(
       (response) => {
-        const ts = getNotificationTimestamp(response.notification);
-        runUnlockFlow(ts);
+        handleNotificationResponse(response);
       }
     );
 
     return () => {
-      notificationSub.current?.remove();
-      responseSub.current?.remove();
+      receivedSub.remove();
+      responseSub.remove();
     };
-  }, [runUnlockFlow]);
+  }, [runUnlockFlow, handleNotificationResponse]);
 
-  // ── Status badge helpers ─────────────────────────────────────────────────
   const isActive = status !== STATUS.IDLE && status !== STATUS.SUCCESS;
 
   return (
     <ScrollView contentContainerStyle={styles.container}>
-      {/* Header */}
       <Text style={styles.appTitle}>🔐 Biometric Unlock</Text>
       <Text style={styles.appSubtitle}>PC-initiated push-to-approve</Text>
 
-      {/* Status card */}
       <View style={[styles.statusCard, isActive && styles.statusCardActive]}>
         <Text style={styles.statusEmoji}>{status.emoji}</Text>
         <Text style={[styles.statusText, { color: status.color }]}>
@@ -196,14 +230,13 @@ export default function App() {
         )}
       </View>
 
-      {/* Manual fallback */}
       <Pressable
         style={({ pressed }) => [
           styles.button,
           pressed && styles.pressed,
           busy && styles.disabled,
         ]}
-        onPress={() => runUnlockFlow(null)}
+        onPress={() => runUnlockFlow(null, false)}
         disabled={busy}
       >
         <Text style={styles.btnText}>
@@ -212,7 +245,7 @@ export default function App() {
       </Pressable>
 
       <Text style={styles.hint}>
-        This button also fires automatically when your PC sends a push notification.
+        Tap an incoming unlock notification — or press above — to verify your fingerprint.
       </Text>
 
       <StatusBar style="light" />
