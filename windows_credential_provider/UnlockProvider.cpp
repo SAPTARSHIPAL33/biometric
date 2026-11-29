@@ -2,16 +2,17 @@
 #include "UnlockCredential.h"
 #include "common.h"
 
+#include <shlguid.h>
 #include <shlwapi.h>
 #include <new>
 
 // Field descriptors shown on our standalone credential tile
 const CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR s_rgCredProvFieldDescriptors[BFI_NUM_FIELDS] =
 {
-    { BFI_TILE_IMAGE,    CPFT_TILE_IMAGE,    const_cast<LPWSTR>(L"Icon"),                    { 0 } },
-    { BFI_TITLE,         CPFT_LARGE_TEXT,    const_cast<LPWSTR>(L"Mobile Biometric Unlock"), { 0 } },
-    { BFI_STATUS_TEXT,   CPFT_SMALL_TEXT,    const_cast<LPWSTR>(L"Status"),                  { 0 } },
-    { BFI_SUBMIT_BUTTON, CPFT_SUBMIT_BUTTON, const_cast<LPWSTR>(L"Unlock"),                  { 0 } },
+    { BFI_TILE_IMAGE,    CPFT_TILE_IMAGE,    const_cast<LPWSTR>(L"Icon"),                    CPFG_CREDENTIAL_PROVIDER_LOGO  },
+    { BFI_TITLE,         CPFT_LARGE_TEXT,    const_cast<LPWSTR>(L"Mobile Biometric Unlock"), CPFG_CREDENTIAL_PROVIDER_LABEL },
+    { BFI_STATUS_TEXT,   CPFT_SMALL_TEXT,    const_cast<LPWSTR>(L"Status"),                  { 0 }                          },
+    { BFI_SUBMIT_BUTTON, CPFT_SUBMIT_BUTTON, const_cast<LPWSTR>(L"Unlock"),                  { 0 }                          },
 };
 
 const FIELD_STATE_PAIR s_rgFieldStatePairs[BFI_NUM_FIELDS] =

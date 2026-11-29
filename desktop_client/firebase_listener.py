@@ -22,7 +22,7 @@ from send_auth_prompt import trigger_mobile_biometric_prompt
 POLL_INTERVAL_SECONDS = 1
 
 # One shared validator instance so its nonce cache persists across events.
-_validator = PayloadValidator(max_age_seconds=180, expected_command="unlock_pc")
+_validator = PayloadValidator(max_age_seconds=5, expected_command="unlock_pc")
 
 
 # ── Firebase initialisation (idempotent) ─────────────────────────────────────

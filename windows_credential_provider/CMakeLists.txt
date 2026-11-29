@@ -30,6 +30,8 @@ target_compile_definitions(BiometricUnlockProvider PRIVATE
 
 target_link_libraries(BiometricUnlockProvider PRIVATE
     ws2_32
+    gdi32
+    gdiplus
     shlwapi
     credui
     secur32

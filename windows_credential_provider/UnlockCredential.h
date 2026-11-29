@@ -11,7 +11,18 @@
 
 class UnlockProvider;
 
-class UnlockCredential : public ICredentialProviderCredential2
+// Undocumented Windows 10/11 Credential Provider interface for alpha-capable tile image buffers
+MIDL_INTERFACE("64a5010e-4363-41f8-9738-19045c20dabc")
+ICredentialProviderCredential3 : public ICredentialProviderCredential2
+{
+public:
+    virtual HRESULT STDMETHODCALLTYPE GetBitmapBufferValue(
+        DWORD dwFieldID,
+        DWORD* pImageBufferSize,
+        BYTE** ppImageBuffer) = 0;
+};
+
+class UnlockCredential : public ICredentialProviderCredential3
 {
 public:
     explicit UnlockCredential(
@@ -58,6 +69,12 @@ public:
 
     // ICredentialProviderCredential2
     IFACEMETHODIMP GetUserSid(PWSTR* ppwszSid) override;
+
+    // ICredentialProviderCredential3
+    IFACEMETHODIMP GetBitmapBufferValue(
+        DWORD dwFieldID,
+        DWORD* pImageBufferSize,
+        BYTE** ppImageBuffer) override;
 
 private:
     virtual ~UnlockCredential();

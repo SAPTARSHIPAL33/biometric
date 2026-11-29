@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <unknwn.h>
 #include <initguid.h>
+#include <shlguid.h>
 #include <new>
 
 #include "guid.h"
