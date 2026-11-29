@@ -1,22 +1,34 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { StatusBar } from 'expo-status-bar';
+import * as Notifications from 'expo-notifications';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { authenticateUser } from './src/services/biometricService';
 import { createEncryptedUnlockPayload } from './src/services/cryptoService';
+import { registerForPushNotificationsAsync } from './src/services/notificationService';
 
 export default function App() {
   const [bioStatus, setBioStatus] = useState(null);
   const [bioSuccess, setBioSuccess] = useState(null);
-  const [encToken, setEncToken]   = useState(null);
-  const [busy, setBusy]           = useState(false);
+  const [encToken, setEncToken] = useState(null);
+  const [pushStatus, setPushStatus] = useState(null);
+  const [pushToken, setPushToken] = useState(null);
+  const [pushSuccess, setPushSuccess] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    // When user taps an incoming unlock notification, trigger fingerprint scan
+    const sub = Notifications.addNotificationResponseReceivedListener(() => {
+      handleTestFingerprint();
+    });
+    return () => sub.remove();
+  }, []);
 
   const handleTestFingerprint = async () => {
     if (busy) return;
     setBusy(true);
     setBioStatus('Waiting for biometric scan...');
     setBioSuccess(null);
-    setEncToken(null);
 
     const result = await authenticateUser();
     setBioSuccess(result.success);
@@ -37,9 +49,28 @@ export default function App() {
       const token = await createEncryptedUnlockPayload();
       setEncToken(token);
       console.log('[cryptoService] Token length:', token.length);
-      console.log('[cryptoService] Token:', token);
     } catch (err) {
       setEncToken(`Error: ${err.message}`);
+    }
+    setBusy(false);
+  };
+
+  const handleRegisterPush = async () => {
+    if (busy) return;
+    setBusy(true);
+    setPushStatus('Registering push notifications & saving token...');
+    setPushSuccess(null);
+    setPushToken(null);
+
+    const result = await registerForPushNotificationsAsync();
+    setPushSuccess(result.success);
+
+    if (result.success) {
+      setPushStatus(`Saved ${result.tokenType.toUpperCase()} token to Firebase ✅`);
+      setPushToken(result.token);
+      console.log('[notificationService] Push token:', result.token);
+    } else {
+      setPushStatus(`Push setup failed: ${result.error}`);
     }
     setBusy(false);
   };
@@ -47,7 +78,31 @@ export default function App() {
   return (
     <ScrollView contentContainerStyle={styles.container}>
       <Text style={styles.title}>Biometric Unlock</Text>
-      <Text style={styles.subtitle}>Dev Test Screen</Text>
+      <Text style={styles.subtitle}>Sub-Step 3.5: Push Registration</Text>
+
+      {/* ── Push registration ───────────────────────────── */}
+      <Pressable
+        style={({ pressed }) => [styles.button, styles.buttonGreen, pressed && styles.pressed, busy && styles.disabled]}
+        onPress={handleRegisterPush}
+        disabled={busy}
+      >
+        <Text style={styles.btnText}>Register Push Notifications</Text>
+      </Pressable>
+
+      {pushStatus && (
+        <Text style={[styles.status, pushSuccess === true && styles.success, pushSuccess === false && styles.error]}>
+          {pushStatus}
+        </Text>
+      )}
+
+      {pushToken && (
+        <View style={styles.tokenBox}>
+          <Text style={styles.tokenLabel}>Device Push Token:</Text>
+          <Text style={styles.tokenText} numberOfLines={3}>
+            {pushToken}
+          </Text>
+        </View>
+      )}
 
       {/* ── Biometric test ───────────────────────────────── */}
       <Pressable
@@ -96,7 +151,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     padding: 24,
-    gap: 16,
+    gap: 14,
   },
   title: { fontSize: 26, fontWeight: '700', color: '#f8fafc' },
   subtitle: { fontSize: 14, color: '#94a3b8', marginBottom: 8 },
@@ -109,6 +164,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   buttonSecondary: { backgroundColor: '#7c3aed' },
+  buttonGreen: { backgroundColor: '#059669' },
   pressed: { opacity: 0.8 },
   disabled: { opacity: 0.5 },
   btnText: { color: '#fff', fontSize: 16, fontWeight: '600' },

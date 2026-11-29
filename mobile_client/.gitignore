@@ -31,7 +31,12 @@ yarn-error.*
 *.pem
 
 # local env files
+.env
 .env*.local
+
+# Firebase native config (contains project/API keys)
+google-services.json
+GoogleService-Info.plist
 
 # typescript
 *.tsbuildinfo
