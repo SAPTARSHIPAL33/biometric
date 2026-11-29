@@ -1,0 +1,4 @@
+LIBRARY BiometricUnlockProvider
+EXPORTS
+    DllCanUnloadNow     PRIVATE
+    DllGetClassObject   PRIVATE

@@ -17,7 +17,19 @@ credentials.json
 
 # IDEs
 .vscode/
+.vs/
 .idea/
+
+# C++ / CMake / MSVC build artifacts
+build/
+out/
+*.dll
+*.obj
+*.pdb
+*.lib
+*.exp
+*.ilk
+*.exe
 
 gen_test_payload.py
 
