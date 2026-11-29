@@ -11,6 +11,9 @@ __pycache__/
 .env
 serviceAccountKey.json
 *.pem
+*.dat
+creds.dat
+credentials.json
 
 # IDEs
 .vscode/
