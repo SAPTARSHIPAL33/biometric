@@ -1,0 +1,5 @@
+Windows Registry Editor Version 5.00
+
+[-HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{B64773B6-447B-4F4B-AB8E-F0B4A73A9774}]
+
+[-HKEY_CLASSES_ROOT\CLSID\{B64773B6-447B-4F4B-AB8E-F0B4A73A9774}]
