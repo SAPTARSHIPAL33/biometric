@@ -182,6 +182,132 @@ HRESULT CreateFingerprintBitmapBuffer(DWORD* outSize, BYTE** outBuffer)
     return hr;
 }
 
+bool InterruptibleSleepMs(const std::atomic<bool>& cancelFlag, const std::atomic<bool>& forceFlag, DWORD totalMs)
+{
+    constexpr DWORD kStepMs = 100;
+    DWORD elapsed = 0;
+    while (elapsed < totalMs)
+    {
+        if (cancelFlag.load() || forceFlag.load())
+        {
+            return !cancelFlag.load();
+        }
+        DWORD chunk = (totalMs - elapsed < kStepMs) ? (totalMs - elapsed) : kStepMs;
+        Sleep(chunk);
+        elapsed += chunk;
+    }
+    return !cancelFlag.load();
+}
+
+bool IsInputDesktopWinlogon()
+{
+    HDESK hInput = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!hInput)
+    {
+        return false;
+    }
+
+    wchar_t name[128]{};
+    DWORD needed = 0;
+    BOOL ok = GetUserObjectInformationW(hInput, UOI_NAME, name, sizeof(name), &needed);
+    CloseHandle(hInput);
+    if (!ok)
+    {
+        return false;
+    }
+    return (_wcsicmp(name, L"Winlogon") == 0);
+}
+
+bool IsSignInScreenFocused()
+{
+    if (!IsInputDesktopWinlogon())
+    {
+        return false;
+    }
+
+    HWND fg = GetForegroundWindow();
+    if (!fg)
+    {
+        return false;
+    }
+
+    DWORD fgPid = 0;
+    GetWindowThreadProcessId(fg, &fgPid);
+    return (fgPid == GetCurrentProcessId());
+}
+
+bool GetCurrentLastInputTime(DWORD& outTick)
+{
+    LASTINPUTINFO lii{};
+    lii.cbSize = sizeof(lii);
+    if (!GetLastInputInfo(&lii))
+    {
+        return false;
+    }
+    outTick = lii.dwTime;
+    return true;
+}
+
+bool WaitForLockCurtainDismissed(
+    const std::atomic<bool>& cancelFlag,
+    const std::atomic<bool>& forceFlag,
+    ULONGLONG createdTick)
+{
+    // If our tile was selected well after lock/boot initialization (e.g. user clicked
+    // Sign-in options -> Mobile Biometric Unlock), fire immediately.
+    if (forceFlag.load() || (GetTickCount64() - createdTick) >= 1500ULL)
+    {
+        return !cancelFlag.load();
+    }
+
+    // Tile was auto-selected by Windows immediately when locking (Win+L) or booting.
+    // Wait briefly for Win+L key release to settle, then wait until the lock curtain
+    // is dismissed or new keyboard/mouse input wakes the sign-in screen.
+    if (!InterruptibleSleepMs(cancelFlag, forceFlag, 1200))
+    {
+        return false;
+    }
+    if (forceFlag.load())
+    {
+        return !cancelFlag.load();
+    }
+
+    const bool focusedAtLock = IsSignInScreenFocused();
+    DWORD baselineInput = 0;
+    const bool hasBaselineInput = GetCurrentLastInputTime(baselineInput);
+
+    while (!cancelFlag.load())
+    {
+        if (forceFlag.load())
+        {
+            return true;
+        }
+
+        const bool focusedNow = IsSignInScreenFocused();
+        if (!focusedAtLock)
+        {
+            // LockApp / Default desktop was covering LogonUI; trigger as soon as LogonUI takes focus.
+            if (focusedNow)
+            {
+                return true;
+            }
+        }
+        else if (focusedNow)
+        {
+            // LogonUI already owned focus behind the lock curtain; wait for new user input.
+            DWORD currentInput = 0;
+            if (hasBaselineInput && GetCurrentLastInputTime(currentInput) && currentInput != baselineInput)
+            {
+                return true;
+            }
+        }
+
+        Sleep(150);
+    }
+
+    return false;
+}
+
 void WipeString(std::string& s)
 {
     if (!s.empty())
@@ -568,10 +694,12 @@ UnlockCredential::UnlockCredential(
     UnlockProvider* provider)
     : _cRef(1)
     , _cpus(cpus)
+    , _createdTick(GetTickCount64())
     , _userSid(userSid ? userSid : L"")
     , _pProvider(provider)
     , _pCredProvCredentialEvents(nullptr)
     , _cancelIpc(false)
+    , _forceImmediate(false)
     , _unlockAuthorized(false)
 {
     DllAddRef();
@@ -702,7 +830,7 @@ void UnlockCredential::_StopIpcTrigger()
     }
 }
 
-void UnlockCredential::_StartIpcTriggerAsync()
+void UnlockCredential::_StartIpcTriggerAsync(bool forceImmediate)
 {
     // Only fire on interactive logon or workstation unlock when the tile is active.
     // Nothing is sent while the laptop sits idle on the lock wallpaper.
@@ -713,44 +841,54 @@ void UnlockCredential::_StartIpcTriggerAsync()
 
     _StopIpcTrigger();
     _cancelIpc.store(false);
+    _forceImmediate.store(forceImmediate);
     _unlockAuthorized.store(false);
 
-    _UpdateStatusText(L"Sending approval prompt to phone...");
+    const bool autoSelectedAtLock = !forceImmediate && ((GetTickCount64() - _createdTick) < 1500ULL);
+    _UpdateStatusText(
+        autoSelectedAtLock
+            ? L"Screen locked — press a key to unlock with phone"
+            : L"Sending approval prompt to phone...");
 
     // Hold a COM reference for the lifetime of the background IPC worker thread.
     AddRef();
     _ipcThread = std::thread([this]()
     {
-        _ipcClient.ConnectSendAndWait(
-            _cancelIpc,
-            [this](const std::wstring& statusText)
-            {
-                _UpdateStatusText(statusText);
-            },
-            [this](const std::string& eventName)
-            {
-                if (eventName == "UNLOCK_AUTHORIZED")
-                {
-                    _unlockAuthorized.store(true);
-                    _UpdateStatusText(L"Phone approved! Completing sign-in...");
+        if (WaitForLockCurtainDismissed(_cancelIpc, _forceImmediate, _createdTick))
+        {
+            _UpdateStatusText(L"Sending approval prompt to phone...");
 
-                    UnlockProvider* provider = nullptr;
+            _ipcClient.ConnectSendAndWait(
+                _cancelIpc,
+                [this](const std::wstring& statusText)
+                {
+                    _UpdateStatusText(statusText);
+                },
+                [this](const std::string& eventName)
+                {
+                    if (eventName == "UNLOCK_AUTHORIZED")
                     {
-                        std::lock_guard<std::mutex> lock(_providerMutex);
-                        provider = _pProvider;
+                        _unlockAuthorized.store(true);
+                        _UpdateStatusText(L"Phone approved! Completing sign-in...");
+
+                        UnlockProvider* provider = nullptr;
+                        {
+                            std::lock_guard<std::mutex> lock(_providerMutex);
+                            provider = _pProvider;
+                            if (provider)
+                            {
+                                provider->AddRef();
+                            }
+                        }
+
                         if (provider)
                         {
-                            provider->AddRef();
+                            provider->NotifyCredentialAuthorized(this);
+                            provider->Release();
                         }
                     }
-
-                    if (provider)
-                    {
-                        provider->NotifyCredentialAuthorized(this);
-                        provider->Release();
-                    }
-                }
-            });
+                });
+        }
 
         Release();
     });
@@ -904,9 +1042,10 @@ HRESULT UnlockCredential::GetSerialization(
         *pcpsiOptionalStatusIcon = CPSI_NONE;
     }
 
-    // Consume authorization once; if not yet authorized, keep waiting.
+    // Consume authorization once; if not yet authorized, wake any pending curtain wait and keep waiting.
     if (!_unlockAuthorized.exchange(false))
     {
+        _forceImmediate.store(true);
         if (ppwszOptionalStatusText)
         {
             std::wstring statusCopy;

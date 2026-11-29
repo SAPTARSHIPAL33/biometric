@@ -79,12 +79,13 @@ public:
 private:
     virtual ~UnlockCredential();
 
-    void _StartIpcTriggerAsync();
+    void _StartIpcTriggerAsync(bool forceImmediate = false);
     void _StopIpcTrigger();
     void _UpdateStatusText(const std::wstring& statusText);
 
     LONG _cRef;
     CREDENTIAL_PROVIDER_USAGE_SCENARIO _cpus;
+    ULONGLONG _createdTick;
     std::wstring _userSid;
     std::wstring _fieldStrings[4];
     std::mutex _stateMutex;
@@ -95,5 +96,6 @@ private:
     IpcClient _ipcClient;
     std::thread _ipcThread;
     std::atomic<bool> _cancelIpc;
+    std::atomic<bool> _forceImmediate;
     std::atomic<bool> _unlockAuthorized;
 };
