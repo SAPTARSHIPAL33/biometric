@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <credentialprovider.h>
+#include <mutex>
 #include <vector>
 
 class UnlockCredential;
@@ -31,6 +32,9 @@ public:
     // ICredentialProviderSetUserArray
     IFACEMETHODIMP SetUserArray(ICredentialProviderUserArray* users) override;
 
+    // Called by UnlockCredential when UNLOCK_AUTHORIZED is received over IPC
+    void NotifyCredentialAuthorized(UnlockCredential* cred);
+
 private:
     virtual ~UnlockProvider();
 
@@ -38,7 +42,10 @@ private:
 
     LONG _cRef;
     CREDENTIAL_PROVIDER_USAGE_SCENARIO _cpus;
+    std::mutex _eventsMutex;
     ICredentialProviderEvents* _pCredProvEvents;
     UINT_PTR _upAdviseContext;
     std::vector<UnlockCredential*> _credentials;
+    DWORD _autoLogonIndex;
+    bool _autoLogonPending;
 };

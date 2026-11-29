@@ -8,10 +8,10 @@
 // Field descriptors shown on our standalone credential tile
 const CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR s_rgCredProvFieldDescriptors[BFI_NUM_FIELDS] =
 {
-    { BFI_TILE_IMAGE,    CPFT_TILE_IMAGE,    const_cast<LPWSTR>(L"Icon"),                  { 0 } },
+    { BFI_TILE_IMAGE,    CPFT_TILE_IMAGE,    const_cast<LPWSTR>(L"Icon"),                    { 0 } },
     { BFI_TITLE,         CPFT_LARGE_TEXT,    const_cast<LPWSTR>(L"Mobile Biometric Unlock"), { 0 } },
-    { BFI_STATUS_TEXT,   CPFT_SMALL_TEXT,    const_cast<LPWSTR>(L"Status"),                { 0 } },
-    { BFI_SUBMIT_BUTTON, CPFT_SUBMIT_BUTTON, const_cast<LPWSTR>(L"Unlock"),                { 0 } },
+    { BFI_STATUS_TEXT,   CPFT_SMALL_TEXT,    const_cast<LPWSTR>(L"Status"),                  { 0 } },
+    { BFI_SUBMIT_BUTTON, CPFT_SUBMIT_BUTTON, const_cast<LPWSTR>(L"Unlock"),                  { 0 } },
 };
 
 const FIELD_STATE_PAIR s_rgFieldStatePairs[BFI_NUM_FIELDS] =
@@ -27,6 +27,8 @@ UnlockProvider::UnlockProvider()
     , _cpus(CPUS_INVALID)
     , _pCredProvEvents(nullptr)
     , _upAdviseContext(0)
+    , _autoLogonIndex(CREDENTIAL_PROVIDER_NO_DEFAULT)
+    , _autoLogonPending(false)
 {
     DllAddRef();
 }
@@ -34,24 +36,35 @@ UnlockProvider::UnlockProvider()
 UnlockProvider::~UnlockProvider()
 {
     _ReleaseEnumeratedCredentials();
-    if (_pCredProvEvents)
     {
-        _pCredProvEvents->Release();
-        _pCredProvEvents = nullptr;
+        std::lock_guard<std::mutex> lock(_eventsMutex);
+        if (_pCredProvEvents)
+        {
+            _pCredProvEvents->Release();
+            _pCredProvEvents = nullptr;
+        }
     }
     DllRelease();
 }
 
 void UnlockProvider::_ReleaseEnumeratedCredentials()
 {
-    for (UnlockCredential* cred : _credentials)
+    std::vector<UnlockCredential*> toRelease;
+    {
+        std::lock_guard<std::mutex> lock(_eventsMutex);
+        toRelease.swap(_credentials);
+        _autoLogonIndex = CREDENTIAL_PROVIDER_NO_DEFAULT;
+        _autoLogonPending = false;
+    }
+
+    for (UnlockCredential* cred : toRelease)
     {
         if (cred)
         {
+            cred->DetachProvider();
             cred->Release();
         }
     }
-    _credentials.clear();
 }
 
 ULONG UnlockProvider::AddRef()
@@ -116,6 +129,7 @@ HRESULT UnlockProvider::SetSerialization(const CREDENTIAL_PROVIDER_CREDENTIAL_SE
 
 HRESULT UnlockProvider::Advise(ICredentialProviderEvents* pcpe, UINT_PTR upAdviseContext)
 {
+    std::lock_guard<std::mutex> lock(_eventsMutex);
     if (_pCredProvEvents)
     {
         _pCredProvEvents->Release();
@@ -133,6 +147,7 @@ HRESULT UnlockProvider::Advise(ICredentialProviderEvents* pcpe, UINT_PTR upAdvis
 
 HRESULT UnlockProvider::UnAdvise()
 {
+    std::lock_guard<std::mutex> lock(_eventsMutex);
     if (_pCredProvEvents)
     {
         _pCredProvEvents->Release();
@@ -170,10 +185,10 @@ HRESULT UnlockProvider::GetFieldDescriptorAt(
     }
 
     const auto& src = s_rgCredProvFieldDescriptors[dwIndex];
-    pDesc->dwFieldID    = src.dwFieldID;
-    pDesc->cpft         = src.cpft;
+    pDesc->dwFieldID     = src.dwFieldID;
+    pDesc->cpft          = src.cpft;
     pDesc->guidFieldType = src.guidFieldType;
-    pDesc->pszLabel     = nullptr;
+    pDesc->pszLabel      = nullptr;
 
     HRESULT hr = SHStrDupW(src.pszLabel, &pDesc->pszLabel);
     if (FAILED(hr))
@@ -202,6 +217,7 @@ HRESULT UnlockProvider::SetUserArray(ICredentialProviderUserArray* users)
         return hr;
     }
 
+    std::vector<UnlockCredential*> created;
     for (DWORD i = 0; i < count; ++i)
     {
         ICredentialProviderUser* pUser = nullptr;
@@ -210,10 +226,10 @@ HRESULT UnlockProvider::SetUserArray(ICredentialProviderUserArray* users)
             PWSTR sid = nullptr;
             if (SUCCEEDED(pUser->GetSid(&sid)))
             {
-                auto* cred = new (std::nothrow) UnlockCredential(_cpus, sid);
+                auto* cred = new (std::nothrow) UnlockCredential(_cpus, sid, this);
                 if (cred)
                 {
-                    _credentials.push_back(cred);
+                    created.push_back(cred);
                 }
                 if (sid)
                 {
@@ -222,6 +238,11 @@ HRESULT UnlockProvider::SetUserArray(ICredentialProviderUserArray* users)
             }
             pUser->Release();
         }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(_eventsMutex);
+        _credentials = std::move(created);
     }
 
     return S_OK;
@@ -237,9 +258,20 @@ HRESULT UnlockProvider::GetCredentialCount(
         return E_INVALIDARG;
     }
 
+    std::lock_guard<std::mutex> lock(_eventsMutex);
     *pdwCount = static_cast<DWORD>(_credentials.size());
-    *pdwDefault = CREDENTIAL_PROVIDER_NO_DEFAULT;
-    *pbAutoLogonWithDefault = FALSE;
+
+    if (_autoLogonPending && _autoLogonIndex < _credentials.size())
+    {
+        *pdwDefault = _autoLogonIndex;
+        *pbAutoLogonWithDefault = TRUE;
+        _autoLogonPending = false;
+    }
+    else
+    {
+        *pdwDefault = CREDENTIAL_PROVIDER_NO_DEFAULT;
+        *pbAutoLogonWithDefault = FALSE;
+    }
     return S_OK;
 }
 
@@ -247,10 +279,49 @@ HRESULT UnlockProvider::GetCredentialAt(
     DWORD dwIndex,
     ICredentialProviderCredential** ppcpc)
 {
-    if (!ppcpc || dwIndex >= _credentials.size())
+    if (!ppcpc)
+    {
+        return E_INVALIDARG;
+    }
+
+    std::lock_guard<std::mutex> lock(_eventsMutex);
+    if (dwIndex >= _credentials.size())
     {
         return E_INVALIDARG;
     }
 
     return _credentials[dwIndex]->QueryInterface(IID_PPV_ARGS(ppcpc));
+}
+
+void UnlockProvider::NotifyCredentialAuthorized(UnlockCredential* cred)
+{
+    ICredentialProviderEvents* events = nullptr;
+    UINT_PTR context = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(_eventsMutex);
+        for (DWORD i = 0; i < static_cast<DWORD>(_credentials.size()); ++i)
+        {
+            if (_credentials[i] == cred)
+            {
+                _autoLogonIndex = i;
+                _autoLogonPending = true;
+                break;
+            }
+        }
+
+        if (_autoLogonPending && _pCredProvEvents)
+        {
+            events = _pCredProvEvents;
+            context = _upAdviseContext;
+            events->AddRef();
+        }
+    }
+
+    if (events)
+    {
+        // Tell LogonUI to re-query GetCredentialCount (which enables AutoLogon for our tile).
+        events->CredentialsChanged(context);
+        events->Release();
+    }
 }

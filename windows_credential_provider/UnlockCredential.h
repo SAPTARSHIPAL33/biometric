@@ -9,10 +9,17 @@
 
 #include "IpcClient.h"
 
+class UnlockProvider;
+
 class UnlockCredential : public ICredentialProviderCredential2
 {
 public:
-    explicit UnlockCredential(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus, PCWSTR userSid = nullptr);
+    explicit UnlockCredential(
+        CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus,
+        PCWSTR userSid = nullptr,
+        UnlockProvider* provider = nullptr);
+
+    void DetachProvider();
 
     // IUnknown
     IFACEMETHODIMP_(ULONG) AddRef() override;
@@ -64,6 +71,8 @@ private:
     std::wstring _userSid;
     std::wstring _fieldStrings[4];
     std::mutex _stateMutex;
+    std::mutex _providerMutex;
+    UnlockProvider* _pProvider;
     ICredentialProviderCredentialEvents* _pCredProvCredentialEvents;
 
     IpcClient _ipcClient;
