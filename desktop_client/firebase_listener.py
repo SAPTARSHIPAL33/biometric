@@ -1,13 +1,12 @@
 """
-firebase_listener.py — Sub-Step 2.6: Firebase listener with full crypto integration.
+firebase_listener.py — Sub-Step 4.2: Integrated Firebase listener + local OS IPC bridge.
 
 Flow:
-  1. Poll /unlock_requests every second.
-  2. When data arrives, extract the Base64 ciphertext.
-  3. Delete the node immediately (consume-once).
-  4. Decrypt with RSA-OAEP private key (decrypt_payload).
-  5. Validate command, timestamp freshness, and nonce replay (PayloadValidator).
-  6. Log [AUTHORIZED] or [REJECTED] — never crash the loop on bad data.
+  1. Start LocalIPCServer (127.0.0.1:<IPC_PORT>).
+  2. When Windows lock screen sends SIGN_IN_ACTIVE -> call trigger_mobile_biometric_prompt().
+  3. Poll Firebase /unlock_requests every second.
+  4. When data arrives, delete node, decrypt RSA-OAEP payload, and validate replay/timestamp.
+  5. On [AUTHORIZED], call ipc_server.send_unlock_command() -> sends UNLOCK_AUTHORIZED.
 """
 
 import time
@@ -17,6 +16,8 @@ from firebase_admin import credentials, db
 
 from config import FIREBASE_DB_URL, SERVICE_ACCOUNT_PATH
 from crypto_utils import PayloadValidator, decrypt_payload
+from os_unlocker import LocalIPCServer
+from send_auth_prompt import trigger_mobile_biometric_prompt
 
 POLL_INTERVAL_SECONDS = 1
 
@@ -32,19 +33,26 @@ def _init_firebase() -> None:
         print(f"[OK]  Firebase initialised → {FIREBASE_DB_URL}")
 
 
-# ── Payload processing ────────────────────────────────────────────────────────
-def _process(raw_data) -> None:
+# ── IPC callback (Windows -> PC -> Phone) ────────────────────────────────────
+def _on_sign_in_active() -> None:
+    """Triggered by LocalIPCServer when the Windows sign-in screen appears."""
+    try:
+        trigger_mobile_biometric_prompt()
+    except Exception as exc:
+        print(f"[ERROR] Failed to trigger mobile biometric prompt: {exc}", flush=True)
+
+
+# ── Payload processing (Phone -> Firebase -> PC -> Windows) ──────────────────
+def _process(raw_data, ipc_server: LocalIPCServer) -> None:
     """
     Extract, decrypt, and validate the incoming payload.
-    Logs [AUTHORIZED] on success, [REJECTED] on any failure.
+    On [AUTHORIZED], dispatches UNLOCK_AUTHORIZED via ipc_server.
     Never raises — all exceptions are caught and logged.
     """
     # ── Step 1: Extract the Base64 ciphertext ───────────────────────────────
     if isinstance(raw_data, dict):
-        # Mobile client is expected to push: { "payload": "<base64>" }
         b64_cipher = raw_data.get("payload")
     elif isinstance(raw_data, str):
-        # Fallback: the whole value is the Base64 string
         b64_cipher = raw_data
     else:
         print(f"[REJECTED] Unknown data format received: {type(raw_data).__name__}", flush=True)
@@ -70,35 +78,41 @@ def _process(raw_data) -> None:
         print(f"[REJECTED] Validation failed: {exc}", flush=True)
         return
 
-    # ── All checks passed ────────────────────────────────────────────────────
-    print("[AUTHORIZED] ✅ Unlock verified! Triggering PC unlock...", flush=True)
-    # TODO Sub-Step 3: call the actual OS unlock / lock action here.
+    # ── Step 4: Authorize & notify Windows lock screen ──────────────────────
+    print("[AUTHORIZED] ✅ Unlock verified! Sending UNLOCK_AUTHORIZED to OS bridge...", flush=True)
+    ipc_server.send_unlock_command()
 
 
-# ── Main polling loop ─────────────────────────────────────────────────────────
+# ── Main entry point ──────────────────────────────────────────────────────────
 def start_listening() -> None:
     _init_firebase()
+
+    ipc_server = LocalIPCServer(on_sign_in_active=_on_sign_in_active)
+    ipc_server.start()
+
     ref = db.reference("/unlock_requests")
     print(f"[INFO] Polling /unlock_requests every {POLL_INTERVAL_SECONDS}s (Ctrl+C to stop).\n")
 
-    while True:
-        try:
-            data = ref.get()
-            if data is not None:
-                print("\n── Incoming data on /unlock_requests ───────────────────────────")
-                print(f"   raw data : {data}", flush=True)
+    try:
+        while True:
+            try:
+                data = ref.get()
+                if data is not None:
+                    print("\n── Incoming data on /unlock_requests ───────────────────────────")
+                    print(f"   raw data : {data}", flush=True)
 
-                # Delete FIRST so a crash during processing doesn't leave
-                # the payload in Firebase and replay it on the next poll.
-                ref.delete()
-                print("   [OK]  Node cleared from Firebase.", flush=True)
+                    # Delete FIRST so a crash during processing doesn't replay it.
+                    ref.delete()
+                    print("   [OK]  Node cleared from Firebase.", flush=True)
 
-                _process(data)
+                    _process(data, ipc_server)
 
-        except Exception as exc:
-            print(f"[ERROR] Poll error: {exc}", flush=True)
+            except Exception as exc:
+                print(f"[ERROR] Poll error: {exc}", flush=True)
 
-        time.sleep(POLL_INTERVAL_SECONDS)
+            time.sleep(POLL_INTERVAL_SECONDS)
+    finally:
+        ipc_server.stop()
 
 
 if __name__ == "__main__":
