@@ -2,7 +2,12 @@
 
 #include <windows.h>
 #include <credentialprovider.h>
+#include <atomic>
+#include <mutex>
 #include <string>
+#include <thread>
+
+#include "IpcClient.h"
 
 class UnlockCredential : public ICredentialProviderCredential2
 {
@@ -50,9 +55,19 @@ public:
 private:
     virtual ~UnlockCredential();
 
+    void _StartIpcTriggerAsync();
+    void _StopIpcTrigger();
+    void _UpdateStatusText(const std::wstring& statusText);
+
     LONG _cRef;
     CREDENTIAL_PROVIDER_USAGE_SCENARIO _cpus;
     std::wstring _userSid;
     std::wstring _fieldStrings[4];
+    std::mutex _stateMutex;
     ICredentialProviderCredentialEvents* _pCredProvCredentialEvents;
+
+    IpcClient _ipcClient;
+    std::thread _ipcThread;
+    std::atomic<bool> _cancelIpc;
+    std::atomic<bool> _unlockAuthorized;
 };

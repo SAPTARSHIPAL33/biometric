@@ -10,6 +10,8 @@ UnlockCredential::UnlockCredential(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus, PCWS
     , _cpus(cpus)
     , _userSid(userSid ? userSid : L"")
     , _pCredProvCredentialEvents(nullptr)
+    , _cancelIpc(false)
+    , _unlockAuthorized(false)
 {
     DllAddRef();
     _fieldStrings[BFI_TILE_IMAGE]    = L"";
@@ -20,6 +22,7 @@ UnlockCredential::UnlockCredential(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus, PCWS
 
 UnlockCredential::~UnlockCredential()
 {
+    _StopIpcTrigger();
     if (_pCredProvCredentialEvents)
     {
         _pCredProvCredentialEvents->Release();
@@ -65,6 +68,7 @@ HRESULT UnlockCredential::QueryInterface(REFIID riid, void** ppv)
 
 HRESULT UnlockCredential::Advise(ICredentialProviderCredentialEvents* pcpce)
 {
+    std::lock_guard<std::mutex> lock(_stateMutex);
     if (_pCredProvCredentialEvents)
     {
         _pCredProvCredentialEvents->Release();
@@ -81,6 +85,8 @@ HRESULT UnlockCredential::Advise(ICredentialProviderCredentialEvents* pcpce)
 
 HRESULT UnlockCredential::UnAdvise()
 {
+    _StopIpcTrigger();
+    std::lock_guard<std::mutex> lock(_stateMutex);
     if (_pCredProvCredentialEvents)
     {
         _pCredProvCredentialEvents->Release();
@@ -89,18 +95,100 @@ HRESULT UnlockCredential::UnAdvise()
     return S_OK;
 }
 
+void UnlockCredential::_UpdateStatusText(const std::wstring& statusText)
+{
+    ICredentialProviderCredentialEvents* events = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        _fieldStrings[BFI_STATUS_TEXT] = statusText;
+        if (!_cancelIpc.load())
+        {
+            events = _pCredProvCredentialEvents;
+            if (events)
+            {
+                events->AddRef();
+            }
+        }
+    }
+    if (events)
+    {
+        events->SetFieldString(this, BFI_STATUS_TEXT, statusText.c_str());
+        events->Release();
+    }
+}
+
+void UnlockCredential::_StopIpcTrigger()
+{
+    _cancelIpc.store(true);
+    _ipcClient.CancelActiveSocket();
+    if (_ipcThread.joinable())
+    {
+        if (_ipcThread.get_id() == std::this_thread::get_id())
+        {
+            _ipcThread.detach();
+        }
+        else
+        {
+            _ipcThread.join();
+        }
+    }
+}
+
+void UnlockCredential::_StartIpcTriggerAsync()
+{
+    // Only fire on interactive logon or workstation unlock when the tile is active.
+    // Nothing is sent while the laptop sits idle on the lock wallpaper.
+    if (_cpus != CPUS_UNLOCK_WORKSTATION && _cpus != CPUS_LOGON)
+    {
+        return;
+    }
+
+    _StopIpcTrigger();
+    _cancelIpc.store(false);
+    _unlockAuthorized.store(false);
+
+    _UpdateStatusText(L"Sending approval prompt to phone...");
+
+    // Hold a COM reference for the lifetime of the background IPC worker thread.
+    AddRef();
+    _ipcThread = std::thread([this]()
+    {
+        _ipcClient.ConnectSendAndWait(
+            _cancelIpc,
+            [this](const std::wstring& statusText)
+            {
+                _UpdateStatusText(statusText);
+            },
+            [this](const std::string& eventName)
+            {
+                if (eventName == "UNLOCK_AUTHORIZED")
+                {
+                    _unlockAuthorized.store(true);
+                    _UpdateStatusText(L"Phone approved! Completing sign-in...");
+                    // Sub-Step 4.6 will trigger AutoLogon / KERB_INTERACTIVE_UNLOCK_LOGON here.
+                }
+            });
+
+        Release();
+    });
+}
+
 HRESULT UnlockCredential::SetSelected(BOOL* pbAutoLogon)
 {
     if (pbAutoLogon)
     {
         *pbAutoLogon = FALSE;
     }
-    // Sub-Step 4.5 will trigger SIGN_IN_ACTIVE over localhost IPC here.
+
+    // Tile is now active on the sign-in / Enter PIN screen -> trigger phone prompt asynchronously.
+    _StartIpcTriggerAsync();
     return S_OK;
 }
 
 HRESULT UnlockCredential::SetDeselected()
 {
+    _StopIpcTrigger();
+    _UpdateStatusText(L"Waiting for phone approval...");
     return S_OK;
 }
 
@@ -126,7 +214,12 @@ HRESULT UnlockCredential::GetStringValue(DWORD dwFieldID, PWSTR* ppwsz)
         return E_INVALIDARG;
     }
 
-    return SHStrDupW(_fieldStrings[dwFieldID].c_str(), ppwsz);
+    std::wstring value;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        value = _fieldStrings[dwFieldID];
+    }
+    return SHStrDupW(value.c_str(), ppwsz);
 }
 
 HRESULT UnlockCredential::GetBitmapValue(DWORD dwFieldID, HBITMAP* phbmp)
@@ -200,14 +293,19 @@ HRESULT UnlockCredential::GetSerialization(
 
     if (ppwszOptionalStatusText)
     {
-        SHStrDupW(L"Waiting for phone approval...", ppwszOptionalStatusText);
+        std::wstring statusCopy;
+        {
+            std::lock_guard<std::mutex> lock(_stateMutex);
+            statusCopy = _fieldStrings[BFI_STATUS_TEXT];
+        }
+        SHStrDupW(statusCopy.c_str(), ppwszOptionalStatusText);
     }
     if (pcpsiOptionalStatusIcon)
     {
         *pcpsiOptionalStatusIcon = CPSI_NONE;
     }
 
-    // Sub-Step 4.5 will serialize KERB_INTERACTIVE_UNLOCK_LOGON from DPAPI creds.dat.
+    // Sub-Step 4.6 will serialize KERB_INTERACTIVE_UNLOCK_LOGON from DPAPI creds.dat.
     return S_OK;
 }
 

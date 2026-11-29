@@ -12,6 +12,7 @@ add_library(BiometricUnlockProvider SHARED
     Dll.cpp
     UnlockProvider.cpp
     UnlockCredential.cpp
+    IpcClient.cpp
     BiometricUnlockProvider.def
 )
 
@@ -28,6 +29,7 @@ target_compile_definitions(BiometricUnlockProvider PRIVATE
 )
 
 target_link_libraries(BiometricUnlockProvider PRIVATE
+    ws2_32
     shlwapi
     credui
     secur32
