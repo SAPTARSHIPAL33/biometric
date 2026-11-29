@@ -5,6 +5,10 @@ Required env vars (set in .env or system environment):
     FIREBASE_DB_URL        : Firebase Realtime Database URL
     SERVICE_ACCOUNT_PATH   : Path to Firebase Admin SDK service-account JSON
     PRIVATE_KEY_PATH       : Path to the RSA-2048 private key PEM file
+    IPC_SHARED_SECRET      : Shared secret authenticating local Windows IPC clients
+
+Optional env vars:
+    IPC_PORT               : Localhost TCP port for OS bridge (default: 55555)
 """
 
 import os
@@ -40,6 +44,20 @@ def _require_file(path_str: str, label: str) -> Path:
     return path
 
 
+def _require_port(var_name: str, default: int) -> int:
+    """Parse and validate a TCP port number from an environment variable."""
+    raw = os.getenv(var_name, str(default)).strip()
+    try:
+        port = int(raw)
+    except ValueError:
+        print(f"[ERROR] {var_name} must be an integer port, got: {raw!r}")
+        sys.exit(1)
+    if not (1 <= port <= 65535):
+        print(f"[ERROR] {var_name} must be between 1 and 65535, got: {port}")
+        sys.exit(1)
+    return port
+
+
 # ── Public configuration values ─────────────────────────────────────────────
 FIREBASE_DB_URL: str = _require_env("FIREBASE_DB_URL")
 SERVICE_ACCOUNT_PATH: Path = _require_file(
@@ -48,6 +66,9 @@ SERVICE_ACCOUNT_PATH: Path = _require_file(
 PRIVATE_KEY_PATH: Path = _require_file(
     _require_env("PRIVATE_KEY_PATH"), "RSA private key"
 )
+IPC_HOST: str = "127.0.0.1"
+IPC_PORT: int = _require_port("IPC_PORT", 55555)
+IPC_SHARED_SECRET: str = _require_env("IPC_SHARED_SECRET")
 
 
 # ── Quick sanity check when run directly ─────────────────────────────────────
@@ -55,3 +76,6 @@ if __name__ == "__main__":
     print(f"   FIREBASE_DB_URL        : {FIREBASE_DB_URL}")
     print(f"   SERVICE_ACCOUNT_PATH   : {SERVICE_ACCOUNT_PATH}")
     print(f"   PRIVATE_KEY_PATH       : {PRIVATE_KEY_PATH}")
+    print(f"   IPC_HOST               : {IPC_HOST}")
+    print(f"   IPC_PORT               : {IPC_PORT}")
+    print(f"   IPC_SHARED_SECRET      : {'*' * 8} (loaded)")
